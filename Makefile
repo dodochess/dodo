@@ -1,16 +1,24 @@
-# Dodo chess engine. Build:  make            (needs g++ with C++17, AVX2 CPU)
-#                            make EXE=dodo   (Linux)
-CC      = gcc
-CXX     = g++
-EXE     ?= dodo.exe
-NET     ?= nets/dodo-gen3-256.nnue
-VERSION ?= 1.5
-ARCH    ?= -march=native
-CXXFLAGS = -O3 $(ARCH) -std=c++17 -I. -Ithird_party/Fathom/src -DSYZYGY -DCORRHIST \
-           -DDODO_VERSION='"$(VERSION)"' -DDODO_NET='"$(NET)"'
-LDFLAGS  = -static -lpthread
+# Dodo chess engine.
+#   make                              Windows build (g++ with C++17, AVX2 CPU)
+#   make EXE=dodo                     Linux build
+#   make EXE=dodo EVALFILE=my.nnue    build with another network (OpenBench passes EVALFILE)
+#   ./dodo bench                      fixed-depth benchmark; last line is "<nodes> nodes <nps> nps"
+CC        = gcc
+CXX       = g++
+EXE      ?= dodo.exe
+EVALFILE ?= nets/dodo-1.8.nnue
+VERSION  ?= 1.8
+ARCH     ?= -march=native
+FEATURES  = -DSYZYGY -DCORRHIST -DPROBCUT -DQSEE -DSPACK -DCUTCNT -DNN_HIDDEN=512 -DNN_KB=1
+CXXFLAGS  = -O3 $(ARCH) -std=c++17 -I. -Ithird_party/Fathom/src $(FEATURES) \
+            -DPARAMS_FILE='"search_params_tuned.h"' \
+            -DDODO_VERSION='"$(VERSION)"' -DDODO_NET='"$(EVALFILE)"'
+LDFLAGS   = -static -lpthread
 
-$(EXE): src/dodo.cpp src/search_params.h $(NET) tbprobe.o
+.PHONY: all clean
+all: $(EXE)
+
+$(EXE): src/dodo.cpp src/search_params_tuned.h src/tuned.h $(EVALFILE) tbprobe.o
 	$(CXX) $(CXXFLAGS) -o $@ src/dodo.cpp tbprobe.o $(LDFLAGS)
 
 tbprobe.o: third_party/Fathom/src/tbprobe.c

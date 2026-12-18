@@ -1,5 +1,4 @@
-// Dodo — UCI chess engine written from scratch.
-// Copyright (C) 2026 Dodo developers. Licensed under the GNU GPL v3 or later; see LICENSE.
+// Annihilator — UCI chess engine written from scratch.
 // Bitboards + magic attacks, PVS alpha-beta, TT, null move, LMR, LMP, futility, SEE, killers/history.
 #include <bits/stdc++.h>
 #include <immintrin.h>
@@ -569,13 +568,19 @@ struct Worker {
     int dext[MAXPLY + 4]; int killers[MAXPLY][2], hist[2][64][64], pv[MAXPLY][MAXPLY], pvLen[MAXPLY], evalStack[MAXPLY];
     int counterMove[12][64], capHist[12][64][6];
     int16_t contHist[12][64][12][64];
-    int mvPiece[MAXPLY + 4], mvTo[MAXPLY + 4], exclMove[MAXPLY + 2]; // move made at ply is stored at index ply + 2
+    int mvPiece[MAXPLY + 4], mvTo[MAXPLY + 4], exclMove[MAXPLY + 2]; bool cutA[MAXPLY + 4] = {}; // move made at ply is stored at index ply + 2
     U64 keyStack[8192 + MAXPLY];
     int corr[2][16384]; // learned eval correction per pawn structure, x256
-    inline int corrected(const Pos &p, int raw) {
+    int ccorr[12][64];  // CONTCORR: correction per previous move (piece, to square), x256
+    int cutCnt[MAXPLY + 4]; // CUTCNT: beta cutoffs among the children of a node
+    inline int corrected(const Pos &p, int raw, int ply = -1) {
 #ifdef CORRHIST
         if (raw == -INF) return raw;
-        return max(-MATE_BOUND + 1, min(MATE_BOUND - 1, raw + corr[p.side][p.pkey & 16383] / 256));
+        int c = corr[p.side][p.pkey & 16383] / 256;
+#ifdef CONTCORR
+        if (ply >= 0 && mvPiece[ply + 1] >= 0) c += ccorr[mvPiece[ply + 1]][mvTo[ply + 1]] / 256;
+#endif
+        return max(-MATE_BOUND + 1, min(MATE_BOUND - 1, raw + c));
 #else
         return raw;
 #endif
@@ -587,7 +592,7 @@ struct Worker {
     void ensureAcc(int ply) { if (accReady[ply]) return; ensureAcc(ply - 1); nnApply(*posS[ply - 1], *posS[ply], accS[ply - 1], accS[ply], dirtyS[ply]); accReady[ply] = 1; }
     inline int evalAt(const Pos &p, int ply) { if (!net) return evaluate(p); ensureAcc(ply); return postEval(p, nnOut(p, accS[ply])); }
 
-    void clear() { memset(corr, 0, sizeof corr); memset(hist, 0, sizeof hist); memset(counterMove, 0, sizeof counterMove); memset(capHist, 0, sizeof capHist); memset(contHist, 0, sizeof contHist); memset(killers, 0, sizeof killers); }
+    void clear() { memset(corr, 0, sizeof corr); memset(ccorr, 0, sizeof ccorr); memset(hist, 0, sizeof hist); memset(counterMove, 0, sizeof counterMove); memset(capHist, 0, sizeof capHist); memset(contHist, 0, sizeof contHist); memset(killers, 0, sizeof killers); }
     inline void checkTime() { if (id == 0 && ((timed && elapsed() >= hardLimit) || (nodeLimit && nodes >= nodeLimit))) stopFlag = true; }
     bool isRep(const Pos &p, int ply) {
         int idx = base + ply;
@@ -692,10 +697,14 @@ struct Worker {
         }
 #endif
         int rawEv = chk ? -INF : (ttHit && e.eval > -INF ? e.eval : evalAt(p, ply));
-        int ev = corrected(p, rawEv);
+        int ev = corrected(p, rawEv, ply);
         evalStack[ply] = ev;
+        bool cutNode = cutA[ply] && !pvNode;
+#ifdef TTEV
+        if (!chk && ttHit && abs(ttScore) < MATE_BOUND && ((ttFlag == 2 && ttScore > ev) || (ttFlag == 1 && ttScore < ev))) ev = ttScore;
+#endif
         bool improving = !chk && ply >= 2 && ev > evalStack[ply - 2];
-        killers[ply + 1][0] = killers[ply + 1][1] = 0;
+        killers[ply + 1][0] = killers[ply + 1][1] = 0; cutCnt[ply + 1] = 0;
         if (!ply) dext[0] = 0;
         if (!pvNode && !chk && !excl) {
             // reverse futility
@@ -707,7 +716,7 @@ struct Worker {
                 if (c.ep >= 0) { c.key ^= zEp[c.ep & 7]; c.ep = -1; }
                 c.half = 0;
                 keyStack[base + ply + 1] = c.key;
-                mvPiece[ply + 2] = -1;
+                mvPiece[ply + 2] = -1; cutA[ply + 1] = !cutNode;
                 int s = -search(c, -beta, -beta + 1, depth - 1 - R, ply + 1, false);
                 if (stopFlag) return 0;
                 if (s >= beta) return s >= MATE_BOUND ? beta : s;
@@ -717,8 +726,30 @@ struct Worker {
                 int s = qsearch(p, alpha, alpha + 1, ply);
                 if (s <= alpha) return s;
             }
+#ifdef PROBCUT
+            int pcBeta = beta + PC_M;
+            if (depth >= 5 && abs(beta) < MATE_BOUND && !(ttHit && ttDepth >= depth - 3 && ttScore < pcBeta)) {
+                MoveList pl; gen(p, pl, true); scoreMoves(p, pl, ttMove, ply, true);
+                for (int i = 0; i < pl.n; i++) {
+                    int m = pick(pl, i);
+                    if (!isCapture(p, m) && !PROMO(m)) continue;
+                    if (see(p, m) < pcBeta - ev) continue;
+                    Pos c = p; if (!make(c, m)) continue;
+                    markChild(ply + 1, c);
+                    keyStack[base + ply + 1] = c.key;
+                    mvPiece[ply + 2] = p.board[FROM(m)]; mvTo[ply + 2] = TO(m);
+                    int s = -qsearch(c, -pcBeta, -pcBeta + 1, ply + 1);
+                    if (s >= pcBeta) { cutA[ply + 1] = !cutNode; s = -search(c, -pcBeta, -pcBeta + 1, depth - 4, ply + 1, true); }
+                    if (stopFlag) return 0;
+                    if (s >= pcBeta) { ttStore(e, p.key, m, toTT(s, ply), rawEv, depth - 3, 2); return s; }
+                }
+            }
+#endif
         }
         if (depth >= 4 && !ttMove && !excl) depth--; // internal iterative reduction
+#ifdef CUTNODE
+        if (cutNode && depth >= 7 && !ttMove && !excl) depth--;
+#endif
         MoveList ml; gen(p, ml, false); scoreMoves(p, ml, ttMove, ply, false);
         int best = -INF, bestM = 0, legal = 0, origAlpha = alpha, quiets[64], nq = 0, caps[32], ncap = 0;
         for (int i = 0; i < ml.n; i++) {
@@ -731,13 +762,16 @@ struct Worker {
                     if (!pvNode && depth <= 8 && nq >= (LMP_B + depth * depth) / (2 - improving)) continue;
                     if (!pvNode && depth <= 8 && ev + FUT_B + FUT_M * depth <= alpha) continue;
                     if (depth <= 3 && qhist < -HP_M * depth) continue;
+#ifdef QSEE
+                    if (depth <= 8 && see(p, m) < -QSEE_M * depth * depth) continue;
+#endif
                 } else if (depth <= 6 && ml.sc[i] < 0 && see(p, m) < -SEEC_M * depth) continue;
             }
             // singular extension: is the hash move much better than every alternative?
             int ext = 0;
             if (ply && m == ttMove && !excl && depth >= SE_D && ttDepth >= depth - 3 && (ttFlag & 2) && abs(ttScore) < MATE_BOUND) {
                 int sBeta = ttScore - SE_M * depth / 16;
-                exclMove[ply] = m;
+                exclMove[ply] = m; cutA[ply] = cutNode;
                 int s = search(p, sBeta - 1, sBeta, (depth - 1) / 2, ply, false);
                 exclMove[ply] = 0;
                 if (stopFlag) return 0;
@@ -756,7 +790,7 @@ struct Worker {
             keyStack[base + ply + 1] = c.key;
             mvPiece[ply + 2] = p.board[FROM(m)]; mvTo[ply + 2] = TO(m);
             int nd = depth - 1 + ext, s; dext[ply + 1] = dext[ply] + (ext >= 2);
-            if (legal == 1) s = -search(c, -beta, -alpha, nd, ply + 1, true);
+            if (legal == 1) { cutA[ply + 1] = !pvNode && !cutNode; s = -search(c, -beta, -alpha, nd, ply + 1, true); }
             else {
                 int r = 0;
                 if (depth >= 3 && quiet) {
@@ -765,8 +799,14 @@ struct Worker {
                     if (m == killers[ply][0] || m == killers[ply][1]) r--;
                     r -= qhist / LMR_H;
                     if (inCheck(c)) r--;
+#ifdef CUTNODE
+                    r += cutNode;
+#endif
 #ifdef SPACK
                     if (ttMove && (isCapture(p, ttMove) || PROMO(ttMove))) r++;
+#endif
+#ifdef CUTCNT
+                    if (cutCnt[ply + 1] > 3) r++;
 #endif
                     r = max(0, min(r, nd - 1));
                 }
@@ -776,9 +816,15 @@ struct Worker {
                     r = max(0, min(r, nd - 1));
                 }
 #endif
+                cutA[ply + 1] = true;
                 s = -search(c, -alpha - 1, -alpha, nd - r, ply + 1, true);
-                if (s > alpha && r > 0) s = -search(c, -alpha - 1, -alpha, nd, ply + 1, true);
-                if (s > alpha && s < beta) s = -search(c, -beta, -alpha, nd, ply + 1, true);
+                if (s > alpha && r > 0) {
+#ifdef DEEPER
+                    nd += (s > best + 43 + 2 * nd) - (s < best + 9); // re-search deeper if the reduced search was far above, shallower if barely
+#endif
+                    cutA[ply + 1] = !cutNode; s = -search(c, -alpha - 1, -alpha, nd, ply + 1, true);
+                }
+                if (s > alpha && s < beta) { cutA[ply + 1] = false; s = -search(c, -beta, -alpha, nd, ply + 1, true); }
             }
             if (stopFlag) return 0;
             if (quiet && nq < 64) quiets[nq++] = m;
@@ -805,6 +851,7 @@ struct Worker {
                             int q = caps[j];
                             histUpdate(capHist[p.board[FROM(q)]][TO(q)][victim(p, q)], q == m ? bonus : -bonus);
                         }
+                        cutCnt[ply]++;
                         break;
                     }
                 }
@@ -817,6 +864,13 @@ struct Worker {
             int &c = corr[p.side][p.pkey & 16383], w = min(16, depth + 1);
             c = (c * (256 - w) + (best - rawEv) * 256 * w) / 256;
             c = max(-256 * 64, min(256 * 64, c));
+#ifdef CONTCORR
+            if (mvPiece[ply + 1] >= 0) { // learns what the pawn table still misses
+                int &cc = ccorr[mvPiece[ply + 1]][mvTo[ply + 1]];
+                cc = (cc * (256 - w) + (best - rawEv - c / 256) * 256 * w) / 256;
+                cc = max(-256 * 32, min(256 * 32, cc));
+            }
+#endif
         }
 #endif
         if (!excl) ttStore(e, p.key, bestM, toTT(best, ply), rawEv, depth, bound);
@@ -964,12 +1018,43 @@ int parseMove(const Pos &p, const string &s) {
     return 0;
 }
 #ifndef GUI
-int main() {
+// Fixed-position benchmark. Last line "<nodes> nodes <nps> nps" is what OpenBench parses.
+static void runBench(int bd) {
+    static const char *BENCH[] = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 1",
+        "r1b2rk1/2q1bppp/p2p1n2/np2p3/3PP3/2P2N1P/PPB2PP1/RNBQR1K1 w - - 0 1",
+        "2r3k1/pp3ppp/4p3/3pP3/3P4/P4N2/1P3PPP/2R3K1 b - - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R w KQkq - 0 1",
+        "6k1/5pp1/7p/8/3B4/1P3P2/P4KPP/2r5 b - - 0 1" };
+    int savedThreads = numThreads; numThreads = 1; ensureWorkers();
+    U64 total = 0; auto b0 = chrono::steady_clock::now();
+    for (const char *f : BENCH) {
+        setFen(root, f); base = 0; keyStack[0] = root.key;
+        tt.assign(tt.size(), TTE()); clearHeuristics();
+        maxDepth = bd; timed = false; nodeLimit = 0; holdBestmove = false; stopFlag = false; startT = chrono::steady_clock::now();
+        think(); total += lastNodes;
+    }
+    long long ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - b0).count();
+    printf("===========================\nDodo %s  bench depth %d\nNodes searched  : %llu\nTime (ms)       : %lld\nNodes/second    : %llu\n",
+           DODO_VERSION, bd, (unsigned long long)total, ms, (unsigned long long)(total * 1000 / (ms + 1)));
+    printf("%llu nodes %llu nps\n", (unsigned long long)total, (unsigned long long)(total * 1000 / (ms + 1)));
+    fflush(stdout);
+    numThreads = savedThreads; ensureWorkers();
+}
+int main(int argc, char **argv) {
     initAttacks(); initZobrist(); initEval(); initNet(); ttResize(64);
     initLmr();
     ensureWorkers();
     const string START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
     setFen(root, START); base = 0; keyStack[0] = root.key;
+    if (argc > 1 && string(argv[1]) == "bench") {   // "dodo bench [depth]" for OpenBench
+        runBench(argc > 2 ? atoi(argv[2]) : 17);
+        stopSearch();
+        return 0;
+    }
     string line;
     while (getline(cin, line)) {
         istringstream is(line); string tok; is >> tok;
@@ -1062,29 +1147,8 @@ int main() {
         }
         else if (tok == "bench") {
             stopSearch();
-            int bd = 13; is >> bd;
-            static const char *BENCH[] = {
-                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-                "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-                "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 1",
-                "r1b2rk1/2q1bppp/p2p1n2/np2p3/3PP3/2P2N1P/PPB2PP1/RNBQR1K1 w - - 0 1",
-                "2r3k1/pp3ppp/4p3/3pP3/3P4/P4N2/1P3PPP/2R3K1 b - - 0 1",
-                "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
-                "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R w KQkq - 0 1",
-                "6k1/5pp1/7p/8/3B4/1P3P2/P4KPP/2r5 b - - 0 1" };
-            int savedThreads = numThreads; numThreads = 1; ensureWorkers();
-            U64 total = 0; auto b0 = chrono::steady_clock::now();
-            for (const char *f : BENCH) {
-                setFen(root, f); base = 0; keyStack[0] = root.key;
-                tt.assign(tt.size(), TTE()); clearHeuristics();
-                maxDepth = bd; timed = false; nodeLimit = 0; holdBestmove = false; stopFlag = false; startT = chrono::steady_clock::now();
-                think(); total += lastNodes;
-            }
-            long long ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - b0).count();
-            printf("===========================\nDodo %s  bench depth %d\nNodes searched  : %llu\nTime (ms)       : %lld\nNodes/second    : %llu\n",
-                   DODO_VERSION, bd, (unsigned long long)total, ms, (unsigned long long)(total * 1000 / (ms + 1)));
-            fflush(stdout);
-            numThreads = savedThreads; ensureWorkers();
+            int bd = 17; is >> bd;
+            runBench(bd);
         }
         else if (tok == "eval") { printf("eval %d (side to move)\n", evaluate(root)); fflush(stdout); }
     }
